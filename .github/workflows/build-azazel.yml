@@ -1,0 +1,149 @@
+# Compiles one commit of azazel for Atlas and publishes the binary with a build provenance
+# attestation. Everything that decides what is built arrives as an input, passed by Atlas's
+# `engine:ensure` from its own pin.json, so nothing about the build is written down twice. The
+# server accepts the result only after `gh attestation verify` names this repository and this file,
+# and the signed parameters below equal what it would have built itself.
+name: build-azazel
+run-name: azazel ${{ inputs.commit }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: The azazel repository to build, as owner/name.
+        required: true
+      commit:
+        description: The full commit to build.
+        required: true
+      image:
+        description: The compiler image, by digest.
+        required: true
+      toolchain:
+        description: The Rust version the build selects inside that image.
+        required: true
+      cargo_args:
+        description: Every cargo build argument except the number of jobs.
+        required: true
+      profile:
+        description: The cargo profile the binary is built with.
+        required: true
+      schema_sha256:
+        description: The sha256 of docs/rpc.schema.json that Atlas has checked in for this commit.
+        required: true
+      tag:
+        description: The name of the release the binary is published under.
+        required: true
+
+permissions: {}
+
+# Two requests for one build wait for each other, and the second finds the release already made.
+concurrency:
+  group: build-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      REPOSITORY: ${{ inputs.repository }}
+      COMMIT: ${{ inputs.commit }}
+      IMAGE: ${{ inputs.image }}
+      TOOLCHAIN: ${{ inputs.toolchain }}
+      CARGO_ARGS: ${{ inputs.cargo_args }}
+      PROFILE: ${{ inputs.profile }}
+      SCHEMA_SHA256: ${{ inputs.schema_sha256 }}
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # The inputs are only ever read as environment variables, never pasted into a script, and are
+      # checked against the shapes Atlas sends before any of them is used.
+      - name: Check the inputs
+        run: |
+          check() { [[ "$2" =~ $3 ]] || { echo "::error::$1 is not in the expected shape"; exit 1; }; }
+          check repository "$REPOSITORY" '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+          check commit "$COMMIT" '^[0-9a-f]{40}$'
+          check image "$IMAGE" '^rust:[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9.-]+@sha256:[0-9a-f]{64}$'
+          check toolchain "$TOOLCHAIN" '^[0-9]+\.[0-9]+\.[0-9]+$'
+          check cargo_args "$CARGO_ARGS" '^[-A-Za-z0-9_ ,.=]+$'
+          check profile "$PROFILE" '^[a-z][a-z0-9-]*$'
+          check schema_sha256 "$SCHEMA_SHA256" '^[0-9a-f]{64}$'
+          check tag "$TAG" '^azazel-[0-9a-f]{40}-[0-9a-f]{12}$'
+
+      - name: Stop if this build is already published
+        id: existing
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists; nothing to build."
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # git, not an action: the commit is fetched by name and must be exactly the one asked for.
+      - name: Fetch the source at the commit
+        if: steps.existing.outputs.found == 'false'
+        run: |
+          git init --quiet src
+          git -C src remote add origin "https://github.com/$REPOSITORY.git"
+          git -C src fetch --quiet --depth 1 origin "$COMMIT"
+          git -C src checkout --quiet --detach FETCH_HEAD
+          [ "$(git -C src rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::checked out the wrong commit"; exit 1; }
+          have=$(sha256sum src/docs/rpc.schema.json | cut -d' ' -f1)
+          [ "$have" = "$SCHEMA_SHA256" ] || { echo "::error::docs/rpc.schema.json is $have, Atlas has $SCHEMA_SHA256"; exit 1; }
+
+      # The server's own build runs in this same image, so the result needs no newer C library than
+      # the image has. The runner's own system is never what compiles.
+      - name: Build in the pinned image
+        if: steps.existing.outputs.found == 'false'
+        run: |
+          mkdir target out
+          docker run --rm \
+            -e RUSTUP_TOOLCHAIN="$TOOLCHAIN" -e CARGO_TARGET_DIR=/target -e CARGO_ARGS \
+            -v "$PWD/src:/src:ro" -v "$PWD/target:/target" -w /src \
+            "$IMAGE" sh -c 'cargo build $CARGO_ARGS -j "$(nproc)"'
+          cp "target/$PROFILE/azazel" out/azazel
+
+      - name: Run it once in the image it was built in
+        if: steps.existing.outputs.found == 'false'
+        run: docker run --rm -v "$PWD/out:/o:ro" "$IMAGE" /o/azazel --version
+
+      - name: Write down what was built
+        if: steps.existing.outputs.found == 'false'
+        run: |
+          jq -n \
+            --arg repository "$REPOSITORY" --arg commit "$COMMIT" --arg image "$IMAGE" \
+            --arg toolchain "$TOOLCHAIN" --arg cargoArgs "$CARGO_ARGS" --arg profile "$PROFILE" \
+            --arg schemaSha256 "$SCHEMA_SHA256" \
+            '{repository: $repository, commit: $commit, image: $image, toolchain: $toolchain, cargoArgs: $cargoArgs, profile: $profile, schemaSha256: $schemaSha256}' \
+            > parameters.json
+          cat parameters.json
+
+      - name: Attest where the binary came from
+        if: steps.existing.outputs.found == 'false'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/azazel
+
+      # Provenance names the workflow and the builder, not the commit that was compiled: that is an
+      # input. This second attestation signs the inputs, so the server can check the commit.
+      - name: Attest what was built
+        if: steps.existing.outputs.found == 'false'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/azazel
+          predicate-type: https://atlas.joshbaker.gg/azazel-build/v1
+          predicate-path: parameters.json
+
+      - name: Publish
+        if: steps.existing.outputs.found == 'false'
+        run: |
+          gh release create "$TAG" out/azazel \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "azazel ${COMMIT:0:12}" \
+            --notes "Built from $REPOSITORY at $COMMIT. Verify with: gh attestation verify azazel --repo $GITHUB_REPOSITORY"
