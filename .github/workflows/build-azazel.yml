@@ -4,7 +4,7 @@
 # server accepts the result only after `gh attestation verify` names this repository and this file,
 # and the signed parameters below equal what it would have built itself.
 name: build-azazel
-run-name: azazel ${{ inputs.commit }}
+run-name: azazel ${{ inputs.tag }}
 
 on:
   workflow_dispatch:
